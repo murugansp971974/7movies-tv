@@ -150,21 +150,58 @@
   };
   window.open = function (url) { noteBlocked('pop-up', url || '(blank)'); return fakeWindow; };
 
-  // Parser-inserted ad scripts and frames: neutralise them before they run.
-  new MutationObserver(function (records) {
+  // Parser-inserted ad scripts and frames: neutralise them.
+  // Work is batched once per animation frame. A flat subtree observer on a busy
+  // Next.js site calls back on every DOM change, and scanning each node right away
+  // makes the page feel sluggish on a TV, so nodes are queued and scanned in
+  // small slices instead (max 80 nodes per frame).
+  var pendingScan = [];
+  var scanScheduled = false;
+  var seenNodes = typeof WeakSet === 'function' ? new WeakSet() : null;
+
+  function scanAdded(node) {
+    if (!node || node.nodeType !== 1) return;
+    if (seenNodes) {
+      if (seenNodes.has(node)) return;
+      seenNodes.add(node);
+    }
+    if (guardElement(node) && node.parentNode) { node.parentNode.removeChild(node); return; }
+    if (!node.querySelectorAll) return;
+    var inner = node.querySelectorAll('script[src],iframe[src],img[src],embed[src],object[data]');
+    for (var k = 0; k < inner.length; k++) {
+      if (guardElement(inner[k]) && inner[k].parentNode) inner[k].parentNode.removeChild(inner[k]);
+    }
+  }
+
+  function scheduleScan() {
+    if (scanScheduled) return;
+    scanScheduled = true;
+    var raf = window.requestAnimationFrame || function (fn) { return setTimeout(fn, 16); };
+    raf(flushScan);
+  }
+
+  function flushScan() {
+    scanScheduled = false;
+    var batch = pendingScan;
+    pendingScan = [];
+    var limit = Math.min(batch.length, 80);
+    for (var i = 0; i < limit; i++) scanAdded(batch[i]);
+    if (batch.length > limit) {
+      for (var j = limit; j < batch.length; j++) pendingScan.push(batch[j]);
+      scheduleScan();
+    }
+  }
+
+  var scanObserver = new MutationObserver(function (records) {
     for (var i = 0; i < records.length; i++) {
       var added = records[i].addedNodes;
       for (var j = 0; j < added.length; j++) {
-        var node = added[j];
-        if (node.nodeType !== 1) continue;
-        if (guardElement(node) && node.parentNode) node.parentNode.removeChild(node);
-        if (node.querySelectorAll) {
-          var inner = node.querySelectorAll('script[src],iframe[src],img[src],embed[src],object[data]');
-          for (var k = 0; k < inner.length; k++) if (guardElement(inner[k]) && inner[k].parentNode) inner[k].parentNode.removeChild(inner[k]);
-        }
+        if (added[j].nodeType === 1) pendingScan.push(added[j]);
       }
     }
-  }).observe(document, { childList: true, subtree: true });
+    if (pendingScan.length) scheduleScan();
+  });
+  scanObserver.observe(document, { childList: true, subtree: true });
 
   // Element hiding for common ad slots, like a content blocker's generic cosmetic rules.
   var HIDE = [
@@ -195,7 +232,8 @@
 
   /* ---------- Remote control UI (top window only) ---------- */
 
-  var pointer = { x: 0, y: 0, visible: true, hideTimer: 0, held: 0, lastKey: 0 };
+  // The pointer never auto-hides: on a TV remote, a vanishing cursor makes the app feel broken.
+  var pointer = { x: 0, y: 0, visible: true, held: 0, lastKey: 0 };
   var KEY = { LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, OK: 13, BACK: 10009, BACK_ALT: 8, ESC: 27, CH_UP: 427, CH_DOWN: 428, PLAY_PAUSE: 10252, PLAY: 415, PAUSE: 19, RED: 403 };
 
   window.addEventListener('message', function (e) {
@@ -213,7 +251,7 @@
     if (ui.root || !document.body) return;
     var root = ui.root = el('div', 'all:initial;position:fixed;top:0;left:0;right:0;bottom:0;pointer-events:none;z-index:2147483647;font:500 22px/1.3 system-ui,sans-serif;');
     root.id = 'sevenmovies-tv-ui';
-    ui.pointer = el('div', 'position:absolute;left:0;top:0;width:30px;height:30px;margin:-15px 0 0 -15px;border-radius:50%;background:rgba(255,255,255,.92);border:3px solid #e50914;box-shadow:0 2px 12px rgba(0,0,0,.6);transition:opacity .3s;', root);
+    ui.pointer = el('div', 'position:absolute;left:0;top:0;width:30px;height:30px;margin:-15px 0 0 -15px;border-radius:50%;background:rgba(255,255,255,.92);border:3px solid #e50914;box-shadow:0 2px 12px rgba(0,0,0,.6);will-change:transform;', root);
     var bar = ui.bar = el('div', 'position:absolute;left:40px;right:40px;top:24px;display:none;align-items:center;padding:14px 18px;border-radius:18px;background:rgba(20,20,24,.94);color:#fff;box-shadow:0 10px 40px rgba(0,0,0,.6);pointer-events:auto;', root);
     ui.input = el('input', 'flex:1;min-width:0;font:500 26px/1.2 system-ui,sans-serif;padding:12px 16px;border-radius:12px;border:2px solid #e50914;background:#fff;color:#111;outline:none;', bar);
     ui.input.type = 'url';
@@ -275,10 +313,8 @@
 
   function drawPointer() {
     if (!ui.pointer) return;
-    ui.pointer.style.transform = 'translate(' + Math.round(pointer.x) + 'px,' + Math.round(pointer.y) + 'px)';
     ui.pointer.style.opacity = pointer.visible ? 1 : 0;
-    clearTimeout(pointer.hideTimer);
-    pointer.hideTimer = setTimeout(function () { pointer.visible = false; if (ui.pointer) ui.pointer.style.opacity = 0; }, 4000);
+    ui.pointer.style.transform = 'translate3d(' + Math.round(pointer.x) + 'px,' + Math.round(pointer.y) + 'px,0)';
   }
 
   function scrollableAt(x, y, dy) {
@@ -304,9 +340,7 @@
     pointer.held = now - pointer.lastKey < 150 ? Math.min(pointer.held + 1, 30) : 0;
     pointer.lastKey = now;
     var step = 20 + pointer.held * 4;
-    var wasHidden = !pointer.visible;
     pointer.visible = true;
-    if (wasHidden) { drawPointer(); return; }
     var nx = pointer.x + dx * step, ny = pointer.y + dy * step;
     var margin = 6;
     if (ny < margin) { scrollBy(ny - margin); ny = margin; }

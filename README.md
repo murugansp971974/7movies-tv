@@ -19,7 +19,7 @@ A small TizenBrew module that opens **https://7movies.mn/** full-screen on a Sam
 
 | Button | Action |
 |---|---|
-| Arrow keys | Move the on-screen pointer (hold near the top/bottom edge to scroll) |
+| Arrow keys | Move the on-screen pointer (it never disappears; hold near the top/bottom edge to scroll) |
 | OK | Click where the pointer is |
 | Back | Go back (or close the address bar / on-screen keyboard) |
 | CH ▲ / Red | Open the address bar (type any website address or search text) |
