@@ -231,8 +231,10 @@
     var style = document.createElement('style');
     style.textContent = 'a:focus, button:focus, input:focus, select:focus, textarea:focus, [tabindex]:focus, [role="button"]:focus, [role="link"]:focus, [role="tab"]:focus, [role="menuitem"]:focus, video:focus {' +
       ' outline: 4px solid #e50914 !important; outline-offset: 3px !important; box-shadow: 0 0 0 6px rgba(229,9,20,.35) !important; border-radius: 6px; }' +
+      ' .sevenmovies-hot {' +
+      ' outline: 4px solid #e50914 !important; outline-offset: 3px !important; box-shadow: 0 0 0 6px rgba(229,9,20,.35) !important; border-radius: 6px; }' +
       ' iframe.sevenmovies-hot, frame.sevenmovies-hot, iframe:focus {' +
-      ' outline: 4px solid #e50914 !important; outline-offset: -4px !important; }';
+      ' outline: 4px solid #e50914 !important; outline-offset: -4px !important; border-radius: 0; }';
     (document.head || document.documentElement).appendChild(style);
   }
   if (document.documentElement) injectFocusStyle();
@@ -250,7 +252,8 @@
 
   var KEY = {
     LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, OK: 13, BACK: 10009, BACK_ALT: 8, ESC: 27,
-    CH_UP: 427, CH_DOWN: 428, PLAY_PAUSE: 10252, PLAY: 415, PAUSE: 19, RED: 403
+    CH_UP: 427, CH_DOWN: 428, PLAY_PAUSE: 10252, PLAY: 415, PAUSE: 19, RED: 403,
+    REW: 412, FF: 417
   };
 
   function editing() {
@@ -271,6 +274,220 @@
         }
       } catch (e) {}
     }
+    return false;
+  }
+
+  /* ---------- Seeking helpers (work in the page and inside the player frame) ---------- */
+
+  var SEEK_SELECTOR = '[role="slider"], #progressTrack, [class*="progress-track" i], [class*="progressTrack" i], [class*="progress-bar" i], [class*="progressBar" i], [class*="seek-bar" i], [class*="seekbar" i], [class*="scrubber" i], [class*="timeline" i]';
+  var scrubState = null;
+
+  function notify(text) {
+    if (TOP) { if (ui.toast) toast(text); }
+    else { try { window.top.postMessage({ sevenToast: text }, '*'); } catch (e) {} }
+  }
+
+  // Seek on-screen display. It lives in the top window so it stays visible in fullscreen
+  // (7movies' player makes the page fullscreen, not the frame); frames ask for it by message.
+  function sendOsd(info) {
+    if (TOP) { showSeekOsd(info); return; }
+    try { window.top.postMessage({ sevenOsd: info }, '*'); } catch (e) {}
+  }
+
+  function showSeekOsd(info) {
+    if (!TOP) return;
+    buildUI();
+    if (!ui.seek) return;
+    clearTimeout(ui.osdTimer);
+    if (!info) { ui.seek.style.display = 'none'; return; }
+    var ratio = Math.max(0, Math.min(1, info.ratio || 0));
+    var base = Math.max(0, Math.min(1, info.base == null ? ratio : info.base));
+    ui.seekTitle.textContent = info.title || 'Jump to';
+    ui.seekTime.textContent = timeText(info.time || 0) + '  /  ' + timeText(info.duration || 0);
+    ui.seekBase.style.width = (base * 100) + '%';
+    ui.seekFill.style.width = (ratio * 100) + '%';
+    ui.seekHint.textContent = info.hint || 'Left/Right: aim   OK: jump   Back: cancel';
+    ui.seek.style.display = 'block';
+    if (info.transient) {
+      ui.osdTimer = setTimeout(function () { if (ui.seek) ui.seek.style.display = 'none'; }, info.transient);
+    }
+  }
+
+  function broadcastToFrames(msg) {
+    var frames = document.querySelectorAll('iframe, frame');
+    for (var i = 0; i < frames.length; i++) {
+      try { if (frames[i].contentWindow) frames[i].contentWindow.postMessage(msg, '*'); } catch (e) {}
+    }
+  }
+
+  function findVideo() {
+    var vids = document.querySelectorAll('video');
+    var best = null, bestArea = 0;
+    for (var i = 0; i < vids.length; i++) {
+      var v = vids[i];
+      var r = v.getBoundingClientRect();
+      var area = r.width * r.height;
+      if (area > bestArea && isVisible(v)) { best = v; bestArea = area; }
+    }
+    return best;
+  }
+
+  function seekInFrame(delta) {
+    var v = findVideo();
+    if (!v) return false;
+    if (!isFinite(v.duration) || v.duration <= 0) { notify('Video not ready yet'); return true; }
+    var t = Math.max(0, Math.min(v.duration - 0.5, (v.currentTime || 0) + delta));
+    try { v.currentTime = t; } catch (e) {}
+    sendOsd({
+      title: (delta >= 0 ? 'Forward ' : 'Back ') + Math.abs(Math.round(delta)) + ' s',
+      ratio: t / v.duration, base: t / v.duration, time: t, duration: v.duration,
+      hint: 'On the timeline, Left/Right aims at any exact point', transient: 1600
+    });
+    return true;
+  }
+
+  function seekAnywhere(delta) {
+    if (seekInFrame(delta)) return true;
+    if (TOP) broadcastToFrames({ sevenSeek: delta });
+    else { try { window.top.postMessage({ sevenCmd: 'seek', delta: delta }, '*'); } catch (e) {} }
+    return false;
+  }
+
+  function timeText(sec) {
+    sec = Math.max(0, Math.round(sec || 0));
+    var h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    function p(n) { return (n < 10 ? '0' : '') + n; }
+    return (h > 0 ? h + ':' + p(m) : m) + ':' + p(s);
+  }
+
+  function isNativeRange(el) {
+    return !!el && el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'range';
+  }
+
+  function isScrubTrack(el) {
+    if (!el || el.nodeType !== 1 || isNativeRange(el) || isFrame(el)) return false;
+    if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.tagName === 'BUTTON' || el.tagName === 'A') return false;
+    var role = String(el.getAttribute('role') || '').toLowerCase();
+    var idc = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+    if (role !== 'slider' && !/progress-?track|progresstrack|progress-?bar|progressbar|seek-?bar|seekbar|scrubber|timeline/.test(idc)) return false;
+    var r = el.getBoundingClientRect();
+    if (r.width < 120 || r.height < 2 || r.height > 160) return false;
+    if (el.querySelector && el.querySelector('button, a[href], input, select, textarea')) return false;
+    return true;
+  }
+
+  function adjustRange(el, dir) {
+    var min = parseFloat(el.min); if (isNaN(min)) min = 0;
+    var max = parseFloat(el.max); if (isNaN(max)) max = 100;
+    var step = parseFloat(el.step); if (isNaN(step) || step <= 0) step = 1;
+    var v = parseFloat(el.value); if (isNaN(v)) v = min;
+    v = Math.max(min, Math.min(max, v + dir * step));
+    el.value = String(v);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    notify(String(Math.round(v * 100) / 100));
+  }
+
+  function pointerLike(el, type, x, y, extra) {
+    var init = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, button: 0 };
+    if (extra) for (var key in extra) if (extra.hasOwnProperty(key)) init[key] = extra[key];
+    var ev;
+    try {
+      ev = (window.PointerEvent && type.indexOf('pointer') === 0) ? new PointerEvent(type, init) : new MouseEvent(type, init);
+    } catch (e) { ev = new MouseEvent(type, init); }
+    el.dispatchEvent(ev);
+  }
+
+  function scrubPoint(el, ratio) {
+    var r = el.getBoundingClientRect();
+    return { x: r.left + Math.max(0.005, Math.min(0.995, ratio)) * r.width, y: r.top + r.height / 2 };
+  }
+
+  // The timeline (progress bar) currently showing in this document: the one being scrubbed,
+  // the one highlighted, or the widest visible timeline on the page.
+  function findScrubTrack(includeHidden) {
+    if (scrubState && scrubState.el && scrubState.el.isConnected) return scrubState.el;
+    if (virtualEl && isScrubTrack(virtualEl) && virtualEl.isConnected) return virtualEl;
+    var nodes = document.querySelectorAll(SEEK_SELECTOR);
+    var best = null, bestW = 0;
+    for (var i = 0; i < nodes.length; i++) {
+      var n = nodes[i];
+      if (ui.root && ui.root.contains(n)) continue;
+      if (!isScrubTrack(n)) continue;
+      if (!includeHidden && !isVisible(n)) continue;
+      var r = n.getBoundingClientRect();
+      if (r.width > bestW) { best = n; bestW = r.width; }
+    }
+    return best;
+  }
+
+  // Move the pending seek position along a progress bar (2% per press; the key auto-repeats
+  // when held) and show the player's own preview plus our OSD with the target time.
+  function adjustScrub(el, dir) {
+    var v = findVideo();
+    if (!v || !isFinite(v.duration) || v.duration <= 0) { notify('Video not ready yet'); return; }
+    if (!scrubState || scrubState.el !== el) {
+      var start = Math.max(0, Math.min(1, (v.currentTime || 0) / v.duration));
+      scrubState = { el: el, ratio: start, base: start };
+    }
+    if (dir) scrubState.ratio = Math.max(0, Math.min(1, scrubState.ratio + dir * 0.02));
+    var pt = scrubPoint(el, scrubState.ratio);
+    pointerLike(el, 'pointermove', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
+    sendOsd({
+      title: 'Jump to', ratio: scrubState.ratio, base: scrubState.base,
+      time: scrubState.ratio * v.duration, duration: v.duration,
+      hint: 'Left/Right: move 2%   OK: jump   Back: cancel'
+    });
+  }
+
+  function cancelScrub() {
+    if (!scrubState) return;
+    scrubState = null;
+    sendOsd(null);
+    wake();
+  }
+
+  function commitScrub(el) {
+    var v = findVideo();
+    if (!v || !isFinite(v.duration) || v.duration <= 0) { notify('Video not ready yet'); return; }
+    if (!scrubState || scrubState.el !== el) { notify('Press Left/Right to pick a point, then OK to jump'); return; }
+    var ratio = scrubState.ratio;
+    var target = ratio * v.duration;
+    var pt = scrubPoint(el, ratio);
+    var savedCapture = el.setPointerCapture;
+    try { el.setPointerCapture = function () {}; } catch (e) {}
+    pointerLike(el, 'pointermove', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
+    pointerLike(el, 'pointerdown', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 });
+    pointerLike(el, 'pointerup', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
+    try {
+      if (savedCapture) el.setPointerCapture = savedCapture; else delete el.setPointerCapture;
+    } catch (e) {}
+    // The player's own handlers normally seek on pointerup; set the time as well in case they don't.
+    try { v.currentTime = target; } catch (e) {}
+    scrubState = null;
+    sendOsd({
+      title: 'Jumped to', ratio: ratio, base: ratio, time: target, duration: v.duration,
+      hint: 'Left/Right: pick another point', transient: 1500
+    });
+    wake();
+  }
+
+  // Left/Right while the highlight is on a slider or timeline: aim along it instead of moving away.
+  function handleHorizontal(dir) {
+    var sign = dir === 'right' ? 1 : -1;
+    var track = null;
+    if (scrubState && scrubState.el && scrubState.el.isConnected) track = scrubState.el;
+    else if (virtualEl && isScrubTrack(virtualEl) && virtualEl.isConnected) track = virtualEl;
+    if (track) {
+      wake();
+      adjustScrub(track, sign);
+      return true;
+    }
+    var cur = currentElement();
+    if (cur && isNativeRange(cur.el)) { adjustRange(cur.el, sign); return true; }
+    if (cur && cur.el.tagName === 'VIDEO') { seekInFrame(sign * 10); return true; }
+    // Inside the player with nothing highlighted yet: Left/Right seek ±10 s straight away.
+    if (!TOP && !cur) { wake(); seekInFrame(sign * 10); return true; }
     return false;
   }
 
@@ -315,7 +532,8 @@
       } catch (e) {}
     }
     var r = el.getBoundingClientRect();
-    if (r.width < 4 || r.height < 4) return false;
+    // 3px is deliberate: the player's timeline track is a thin 3px bar.
+    if (r.width < 4 || r.height < 3) return false;
     // Drop off-canvas elements (menus parked far outside the page) but keep items
     // sitting off-screen inside horizontal carousels, so they can be scrolled into view.
     if (r.right < -400 || r.bottom < -400 || r.left > window.innerWidth + 4000 || r.top > window.innerHeight + 4000) return false;
@@ -340,6 +558,19 @@
       } else if (el.getAttribute('tabindex') === '-1' && !(el.matches && el.matches('[role="button"], [role="link"], [onclick]'))) continue;
       if (!isVisible(el)) continue;
       out.push({ el: el, r: el.getBoundingClientRect() });
+    }
+    // Player timelines / sliders that are plain <div>s are selectable too. On the site's own
+    // pages only when a video is playing right there, so page decorations are never picked up.
+    var tracks = document.querySelectorAll(SEEK_SELECTOR);
+    if (tracks.length && (!TOP || findVideo())) {
+      for (var t = 0; t < tracks.length; t++) {
+        var tr = tracks[t];
+        if (ui.root && ui.root.contains(tr)) continue;
+        if (!isScrubTrack(tr) || !isVisible(tr)) continue;
+        var dup = false;
+        for (var d = 0; d < out.length; d++) { if (out[d].el === tr) { dup = true; break; } }
+        if (!dup) out.push({ el: tr, r: tr.getBoundingClientRect() });
+      }
     }
     return out;
   }
@@ -381,17 +612,23 @@
   }
 
   function focusEl(el) {
-    if (isFrame(el)) {
-      // Remember where we came from so Back from the player can return the highlight there.
+    if (isFrame(el) || isScrubTrack(el)) {
+      // Frames and timelines are highlighted "virtually" (red ring drawn on them) because
+      // moving real keyboard focus into a frame would trap the arrow keys there.
       if (virtualEl === el) return;
       if (virtualEl && virtualEl !== el) virtualEl.classList.remove('sevenmovies-hot');
-      if (lastFocus && lastFocus !== el && !isFrame(lastFocus) && lastFocus.isConnected) topReturnEl = lastFocus;
+      if (lastFocus && lastFocus !== el && !isFrame(lastFocus) && !isScrubTrack(lastFocus) && lastFocus.isConnected) topReturnEl = lastFocus;
       virtualEl = el;
       lastFocus = el;
       el.classList.add('sevenmovies-hot');
       hover(null);
-      try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
-      try { if (el.contentWindow) el.contentWindow.postMessage({ sevenPing: 1 }, '*'); } catch (e) {}
+      var fr = el.getBoundingClientRect();
+      if (isFrame(el)) {
+        try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+        try { if (el.contentWindow) el.contentWindow.postMessage({ sevenPing: 1 }, '*'); } catch (e) {}
+      } else if (fr.top < 0 || fr.bottom > window.innerHeight || fr.left < 0 || fr.right > window.innerWidth) {
+        try { el.scrollIntoView({ block: 'nearest', inline: 'center' }); } catch (e) {}
+      }
       return;
     }
     if (virtualEl) { virtualEl.classList.remove('sevenmovies-hot'); virtualEl = null; }
@@ -483,7 +720,7 @@
     } catch (e) {}
     if (TOP && !frameHintShown && ui.toast) {
       frameHintShown = true;
-      toast('Player: arrows pick controls, OK selects, Back returns to the page');
+      toast('Player: Left/Right jumps along the timeline, Down picks the buttons, Back returns to the page');
     }
   }
 
@@ -511,6 +748,13 @@
     if (!cur) { moveFocus('down'); return; }
     var el = cur.el;
     if (isFrame(el)) { enterFrame(el); return; }
+    if (isScrubTrack(el)) {
+      wake();
+      if (scrubState && scrubState.el === el) commitScrub(el);
+      else adjustScrub(el, 0);
+      return;
+    }
+    if (isNativeRange(el)) return;
     try { el.click(); } catch (e) {
       try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); } catch (e2) {}
     }
@@ -552,7 +796,18 @@
     ui.count.textContent = blocked;
     var help = el('span', 'white-space:nowrap;color:#bbb;font-size:18px;margin-left:16px;', bar);
     help.textContent = 'OK go | Back close | CH down = 7movies home';
-    ui.toast = el('div', 'position:absolute;left:50%;bottom:48px;transform:translateX(-50%);padding:12px 22px;border-radius:999px;background:rgba(20,20,24,.9);color:#fff;font-size:20px;opacity:0;transition:opacity .3s;white-space:nowrap;', root);
+    ui.toast = el('div', 'position:absolute;left:50%;bottom:48px;transform:translateX(-50%);padding:12px 22px;border-radius:999px;background:rgba(20,20,24,.9);color:#fff;font-size:20px;opacity:0;transition:opacity .3s;white-space:nowrap;max-width:80vw;overflow:hidden;text-overflow:ellipsis;', root);
+    // Seek OSD: shows the exact target time and where it sits on the movie while aiming on the timeline.
+    ui.seek = el('div', 'position:absolute;left:50%;top:40px;transform:translateX(-50%);width:720px;max-width:78vw;box-sizing:border-box;padding:16px 24px 14px;border-radius:18px;background:rgba(20,20,24,.94);color:#fff;box-shadow:0 10px 40px rgba(0,0,0,.65);display:none;font:600 24px/1.25 system-ui,sans-serif;', root);
+    var seekRow = el('div', 'display:flex;justify-content:space-between;align-items:baseline;', ui.seek);
+    ui.seekTitle = el('span', '', seekRow);
+    ui.seekTitle.textContent = 'Jump to';
+    ui.seekTime = el('span', 'color:#ffb4b4;white-space:nowrap;margin-left:16px;', seekRow);
+    var seekRail = el('div', 'position:relative;height:10px;border-radius:999px;background:rgba(255,255,255,.22);margin:12px 0 10px;overflow:hidden;', ui.seek);
+    ui.seekBase = el('div', 'position:absolute;left:0;top:0;bottom:0;width:0;background:rgba(255,255,255,.32);', seekRail);
+    ui.seekFill = el('div', 'position:absolute;left:0;top:0;bottom:0;width:0;background:#e50914;', seekRail);
+    ui.seekHint = el('div', 'font-weight:400;font-size:17px;color:#c9c9cf;', ui.seek);
+    ui.seekHint.textContent = 'Left/Right: aim   OK: jump   Back: cancel';
     document.body.appendChild(root);
     ui.input.addEventListener('keydown', function (e) {
       if (e.keyCode === KEY.OK) { e.preventDefault(); go(ui.input.value); }
@@ -721,6 +976,13 @@
       if (TOP) toggleMode(); else try { window.top.postMessage({ sevenCmd: 'mode' }, '*'); } catch (err) {}
       return;
     }
+    // Remote's Rewind / Fast-Forward buttons: jump 10 seconds, from any page or frame.
+    if (k === KEY.REW || k === KEY.FF) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (!TOP) wake();
+      seekAnywhere(k === KEY.FF ? 10 : -10);
+      return;
+    }
 
     // Typing in a text field: arrows left/right move the caret, up/down leaves the field.
     if (editing()) {
@@ -769,11 +1031,15 @@
     else if (k === KEY.DOWN) dir = 'down';
     if (dir) {
       e.preventDefault(); e.stopImmediatePropagation();
+      // Highlight on a timeline: aim along it instead of moving to a neighbour.
+      if ((dir === 'left' || dir === 'right') && handleHorizontal(dir)) return;
+      // Leaving the timeline vertically cancels a pending jump.
+      if (scrubState) cancelScrub();
       // Inside a player frame the control bar may be hidden. Wake it, then wait a
       // moment for it to appear before looking for something to highlight.
       if (!TOP && !currentElement()) {
         wake();
-        setTimeout(function () { moveFocus(dir); }, 220);
+        setTimeout(function () { moveFocus(dir); }, 240);
       } else {
         moveFocus(dir);
       }
@@ -793,6 +1059,12 @@
 
     if (k === KEY.BACK || k === KEY.BACK_ALT || k === KEY.ESC) {
       e.preventDefault(); e.stopImmediatePropagation();
+      // A pending jump is cancelled first; a second Back leaves the player.
+      if (scrubState) {
+        cancelScrub();
+        notify('Seek cancelled');
+        return;
+      }
       // Inside a player frame: leave real fullscreen first, otherwise hand focus back to the page.
       if (!TOP) {
         try {
@@ -817,6 +1089,7 @@
 
   function leaveFrame() {
     if (!TOP) return;
+    showSeekOsd(null);
     var active = document.activeElement;
     if (isFrame(active)) {
       try { active.blur(); } catch (e) {}
@@ -855,9 +1128,12 @@
         }
         return;
       }
+      if (d.sevenToast) { if (ui.toast) toast(String(d.sevenToast)); return; }
+      if (d.sevenOsd !== undefined) { showSeekOsd(d.sevenOsd); return; }
       if (d.sevenCmd === 'bar') openBar();
       else if (d.sevenCmd === 'home') location.href = HOME;
       else if (d.sevenCmd === 'mode') toggleMode();
+      else if (d.sevenCmd === 'seek' && typeof d.delta === 'number') { seekAnywhere(d.delta); }
       else if (d.sevenCmd === 'unfocus') leaveFrame();
       else if (d.sevenCmd === 'back') { if (history.length > 1) history.back(); else location.href = HOME; }
     });
@@ -871,10 +1147,25 @@
         try { window.top.postMessage({ sevenPong: 1 }, '*'); } catch (e) {}
         return;
       }
+      if (d.sevenSeek && typeof d.sevenSeek === 'number') {
+        wake();
+        seekInFrame(d.sevenSeek);
+        return;
+      }
       if (d.sevenEnter) {
         lastActivity = Date.now();
         wake();
         setTimeout(wake, 150);
+        // Land the highlight on the timeline so Left/Right can jump to any point
+        // straight away; Up then moves the highlight onto the control buttons.
+        var tries = 0;
+        (function landOnTimeline() {
+          tries++;
+          if (tries > 1 && (virtualEl || (document.activeElement && document.activeElement !== document.body))) return;
+          var track = findScrubTrack(false);
+          if (track) { focusEl(track); return; }
+          if (tries < 8) setTimeout(landOnTimeline, 160);
+        })();
       }
     });
     // Keep a player's auto-hiding control bar open while the user is navigating this frame.
