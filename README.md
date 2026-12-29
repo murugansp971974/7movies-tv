@@ -27,8 +27,15 @@ A small TizenBrew module that opens **https://7movies.mn/** full-screen on a Sam
 | Up/Down while typing | Leave the text box and go back to the highlight |
 | CH ▲ | Open the address bar (type any website or search text) |
 | CH ▼ | Go to 7movies.mn home |
-| Play / Pause | Play or pause the video on screen (while a video is highlighted, ◄ / ► seek ±10 s) |
+| Play / Pause | Play or pause the video on screen |
 | Red | Switch to Pointer mode / back to Selection mode |
+
+**Video player** — the player runs inside its own frame:
+
+1. Highlight the video area (red border around the player) and press **OK** to step into the player.
+2. The player's control bar wakes up. **Arrows** move the highlight between its buttons — Play/Pause, Rewind/Forward, **Server** (switch source/provider), **Settings** (quality, speed), **Subtitles**, Fullscreen, Mute.
+3. Press **OK** on a button to use it. Panels that open (Server, Settings, Subtitles) are navigated the same way.
+4. Press **Back** to leave the player and return to the page (press Back again to go to the previous page). Back also exits fullscreen first.
 
 **Pointer mode** — a free on-screen cursor for hard-to-reach spots:
 

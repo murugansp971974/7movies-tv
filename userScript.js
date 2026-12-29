@@ -230,7 +230,9 @@
   function injectFocusStyle() {
     var style = document.createElement('style');
     style.textContent = 'a:focus, button:focus, input:focus, select:focus, textarea:focus, [tabindex]:focus, [role="button"]:focus, [role="link"]:focus, [role="tab"]:focus, [role="menuitem"]:focus, video:focus {' +
-      ' outline: 4px solid #e50914 !important; outline-offset: 3px !important; box-shadow: 0 0 0 6px rgba(229,9,20,.35) !important; border-radius: 6px; }';
+      ' outline: 4px solid #e50914 !important; outline-offset: 3px !important; box-shadow: 0 0 0 6px rgba(229,9,20,.35) !important; border-radius: 6px; }' +
+      ' iframe.sevenmovies-hot, frame.sevenmovies-hot, iframe:focus {' +
+      ' outline: 4px solid #e50914 !important; outline-offset: -4px !important; }';
     (document.head || document.documentElement).appendChild(style);
   }
   if (document.documentElement) injectFocusStyle();
@@ -274,9 +276,34 @@
 
   /* ---------- Selection mode (arrow-key highlight navigation) ---------- */
 
-  var SELECTOR = 'a[href], button, input:not([type="hidden"]), select, textarea, [tabindex], [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], summary, [onclick], video[controls], audio[controls]';
+  var SELECTOR = 'a[href], button, input:not([type="hidden"]), select, textarea, [tabindex], [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], summary, [onclick], video[controls], audio[controls], iframe[src], frame[src]';
   var lastFocus = null;
   var lastHovered = null;
+  // An <iframe> (e.g. the video player) is highlighted "virtually": we draw the ring on it
+  // without moving keyboard focus inside, so arrow keys can still walk past it. OK enters it.
+  var virtualEl = null;
+  var topReturnEl = null;
+  var frameHintShown = false;
+  var lastActivity = 0;
+  var wakeFlip = 0;
+
+  // Wake up hover-driven controls (like a video player's auto-hiding control bar) by
+  // dispatching a synthetic mouse move with changing coordinates.
+  function wake() {
+    try {
+      wakeFlip = wakeFlip ? 0 : 1;
+      var h = window.innerHeight || 400;
+      var x = 30 + wakeFlip, y = h - 30 - wakeFlip;
+      var target = (document.elementFromPoint && document.elementFromPoint(x, y)) || document.body || document.documentElement;
+      if (!target) return;
+      var init = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y, movementX: wakeFlip ? 1 : 0, movementY: 0 };
+      target.dispatchEvent(new MouseEvent('mousemove', init));
+    } catch (e) {}
+  }
+
+  function isFrame(el) {
+    return !!el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME');
+  }
 
   function isVisible(el) {
     if (!el || el.nodeType !== 1 || !el.isConnected) return false;
@@ -305,7 +332,12 @@
     for (var i = 0; i < nodes.length && out.length < 700; i++) {
       var el = nodes[i];
       if (ui.root && ui.root.contains(el)) continue;
-      if (el.getAttribute('tabindex') === '-1' && !(el.matches && el.matches('[role="button"], [role="link"], [onclick]'))) continue;
+      if (isFrame(el)) {
+        var fsrc = el.getAttribute('src') || '';
+        if (!/^https?:/i.test(fsrc)) continue;
+        var fr = el.getBoundingClientRect();
+        if (fr.width < 160 || fr.height < 90) continue;
+      } else if (el.getAttribute('tabindex') === '-1' && !(el.matches && el.matches('[role="button"], [role="link"], [onclick]'))) continue;
       if (!isVisible(el)) continue;
       out.push({ el: el, r: el.getBoundingClientRect() });
     }
@@ -315,6 +347,9 @@
   // The element the highlight is currently on (activeElement, or the last one we focused
   // if focus has since dropped to <body> after a re-render).
   function currentElement() {
+    if (virtualEl && virtualEl.isConnected && isVisible(virtualEl)) {
+      return { el: virtualEl, r: virtualEl.getBoundingClientRect() };
+    }
     var a = document.activeElement;
     if (a && a !== document.body && a !== document.documentElement && a.matches && a.matches(SELECTOR) && isVisible(a)) {
       return { el: a, r: a.getBoundingClientRect() };
@@ -346,6 +381,20 @@
   }
 
   function focusEl(el) {
+    if (isFrame(el)) {
+      // Remember where we came from so Back from the player can return the highlight there.
+      if (virtualEl === el) return;
+      if (virtualEl && virtualEl !== el) virtualEl.classList.remove('sevenmovies-hot');
+      if (lastFocus && lastFocus !== el && !isFrame(lastFocus) && lastFocus.isConnected) topReturnEl = lastFocus;
+      virtualEl = el;
+      lastFocus = el;
+      el.classList.add('sevenmovies-hot');
+      hover(null);
+      try { el.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) {}
+      try { if (el.contentWindow) el.contentWindow.postMessage({ sevenPing: 1 }, '*'); } catch (e) {}
+      return;
+    }
+    if (virtualEl) { virtualEl.classList.remove('sevenmovies-hot'); virtualEl = null; }
     lastFocus = el;
     try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) { return; } }
     var r = el.getBoundingClientRect();
@@ -424,9 +473,44 @@
     return true;
   }
 
+  function doEnterFrame(fr) {
+    try { fr.focus(); } catch (e) {}
+    try {
+      if (fr.contentWindow) {
+        fr.contentWindow.focus();
+        fr.contentWindow.postMessage({ sevenEnter: 1 }, '*');
+      }
+    } catch (e) {}
+    if (TOP && !frameHintShown && ui.toast) {
+      frameHintShown = true;
+      toast('Player: arrows pick controls, OK selects, Back returns to the page');
+    }
+  }
+
+  // Before moving focus into a player iframe, check that our script is running inside it
+  // (ping/pong). If it isn't, entering would leave the user stuck inside the frame.
+  function enterFrame(fr) {
+    if (fr.__sevenOk === true) { doEnterFrame(fr); return; }
+    var pinged = false;
+    try {
+      if (fr.contentWindow) { fr.contentWindow.postMessage({ sevenPing: 1 }, '*'); pinged = true; }
+    } catch (e) {}
+    if (!pinged) {
+      if (TOP && ui.toast) toast("This player can't be remote-controlled here.");
+      return;
+    }
+    if (TOP && ui.toast) toast('Connecting to the player...');
+    setTimeout(function () {
+      if (fr.__sevenOk === true) doEnterFrame(fr);
+      else if (TOP && ui.toast) toast("Player didn't answer — press OK again in a second.");
+    }, 450);
+  }
+
   function activate() {
-    var el = currentElement() ? (document.activeElement && document.activeElement !== document.body ? document.activeElement : currentElement().el) : null;
-    if (!el) { moveFocus('down'); return; }
+    var cur = currentElement();
+    if (!cur) { moveFocus('down'); return; }
+    var el = cur.el;
+    if (isFrame(el)) { enterFrame(el); return; }
     try { el.click(); } catch (e) {
       try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); } catch (e2) {}
     }
@@ -608,6 +692,8 @@
 
   function handleKey(e) {
     var k = e.keyCode;
+    lastActivity = Date.now();
+    if (!TOP) wake();
     buildUI();
 
     // Address bar open: the input owns the keyboard.
@@ -683,7 +769,14 @@
     else if (k === KEY.DOWN) dir = 'down';
     if (dir) {
       e.preventDefault(); e.stopImmediatePropagation();
-      moveFocus(dir);
+      // Inside a player frame the control bar may be hidden. Wake it, then wait a
+      // moment for it to appear before looking for something to highlight.
+      if (!TOP && !currentElement()) {
+        wake();
+        setTimeout(function () { moveFocus(dir); }, 220);
+      } else {
+        moveFocus(dir);
+      }
       return;
     }
 
@@ -700,13 +793,51 @@
 
     if (k === KEY.BACK || k === KEY.BACK_ALT || k === KEY.ESC) {
       e.preventDefault(); e.stopImmediatePropagation();
+      // Inside a player frame: leave real fullscreen first, otherwise hand focus back to the page.
+      if (!TOP) {
+        try {
+          if (document.fullscreenElement) { document.exitFullscreen(); return; }
+          if (document.webkitFullscreenElement) { document.webkitExitFullscreen(); return; }
+        } catch (err) {}
+        try { window.top.postMessage({ sevenCmd: 'unfocus' }, '*'); } catch (err) {}
+        return;
+      }
+      // Top window: leave fullscreen first, then go back a page.
+      try {
+        if (document.fullscreenElement) { document.exitFullscreen(); return; }
+        if (document.webkitFullscreenElement) { document.webkitExitFullscreen(); return; }
+      } catch (err) {}
       if (history.length > 1) history.back();
-      else if (TOP) location.href = HOME;
-      else { try { window.top.postMessage({ sevenCmd: 'back' }, '*'); } catch (err) {} }
+      else location.href = HOME;
+      return;
     }
   }
 
   window.addEventListener('keydown', handleKey, true);
+
+  function leaveFrame() {
+    if (!TOP) return;
+    var active = document.activeElement;
+    if (isFrame(active)) {
+      try { active.blur(); } catch (e) {}
+      try { window.focus(); } catch (e) {}
+    }
+    if (topReturnEl && topReturnEl.isConnected && !isFrame(topReturnEl) && isVisible(topReturnEl)) {
+      focusEl(topReturnEl);
+    } else if (document.body) {
+      try { document.body.focus({ preventScroll: true }); } catch (e) {}
+    }
+  }
+
+  function syncFullscreenUi() {
+    if (!TOP || !ui.root) return;
+    var fs = document.fullscreenElement || document.webkitFullscreenElement;
+    if (fs && !/^(VIDEO|IFRAME)$/i.test(fs.tagName) && fs !== ui.root) {
+      if (ui.root.parentNode !== fs) fs.appendChild(ui.root);
+    } else if (document.body && ui.root.parentNode !== document.body) {
+      document.body.appendChild(ui.root);
+    }
+  }
 
   if (TOP) {
     window.addEventListener('message', function (e) {
@@ -717,11 +848,44 @@
         if (ui.count) ui.count.textContent = blocked;
         return;
       }
+      if (d.sevenPong) {
+        var frames = document.querySelectorAll('iframe, frame');
+        for (var fi = 0; fi < frames.length; fi++) {
+          try { if (frames[fi].contentWindow === e.source) frames[fi].__sevenOk = true; } catch (err) {}
+        }
+        return;
+      }
       if (d.sevenCmd === 'bar') openBar();
       else if (d.sevenCmd === 'home') location.href = HOME;
       else if (d.sevenCmd === 'mode') toggleMode();
+      else if (d.sevenCmd === 'unfocus') leaveFrame();
       else if (d.sevenCmd === 'back') { if (history.length > 1) history.back(); else location.href = HOME; }
     });
+    document.addEventListener('fullscreenchange', syncFullscreenUi);
+    document.addEventListener('webkitfullscreenchange', syncFullscreenUi);
+  } else {
+    window.addEventListener('message', function (e) {
+      var d = e.data;
+      if (!d || typeof d !== 'object') return;
+      if (d.sevenPing) {
+        try { window.top.postMessage({ sevenPong: 1 }, '*'); } catch (e) {}
+        return;
+      }
+      if (d.sevenEnter) {
+        lastActivity = Date.now();
+        wake();
+        setTimeout(wake, 150);
+      }
+    });
+    // Keep a player's auto-hiding control bar open while the user is navigating this frame.
+    setInterval(function () {
+      try {
+        if (Date.now() - lastActivity > 15000) return;
+        if (!document.hasFocus || !document.hasFocus()) return;
+        if (document.visibilityState === 'hidden') return;
+        wake();
+      } catch (e) {}
+    }, 1200);
   }
 
   if (document.body) buildUI();
