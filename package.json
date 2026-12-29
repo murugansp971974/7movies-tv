@@ -1,0 +1,21 @@
+{
+  "name": "7movies-tv",
+  "appName": "7Movies TV",
+  "version": "1.0.0",
+  "description": "Opens 7movies.mn inside TizenBrew with a remote-controlled pointer, an address bar and an ad blocker.",
+  "packageType": "mods",
+  "websiteURL": "https://7movies.mn/",
+  "main": "userScript.js",
+  "keys": [
+    "ChannelUp",
+    "ChannelDown",
+    "ColorF0Red",
+    "MediaPlayPause",
+    "MediaPlay",
+    "MediaPause"
+  ],
+  "repository": {
+    "url": "https://github.com/murugansp971974/7movies-tv"
+  },
+  "license": "MIT"
+}
