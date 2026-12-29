@@ -252,7 +252,7 @@
 
   var KEY = {
     LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, OK: 13, BACK: 10009, BACK_ALT: 8, ESC: 27,
-    CH_UP: 427, CH_DOWN: 428, PLAY_PAUSE: 10252, PLAY: 415, PAUSE: 19, RED: 403,
+    CH_UP: 427, CH_DOWN: 428, PLAY_PAUSE: 10252, PLAY: 415, PAUSE: 19, RED: 403, GREEN: 404,
     REW: 412, FF: 417
   };
 
@@ -421,27 +421,38 @@
     return best;
   }
 
-  // Move the pending seek position along a progress bar (2% per press; the key auto-repeats
-  // when held) and show the player's own preview plus our OSD with the target time.
-  function adjustScrub(el, dir) {
+  // "Jump mode": our own big on-screen jump box is open. It does not depend on the player's
+  // own tiny controls at all — the video element in this frame is seeked directly.
+  // Left/Right = 2%, Rewind/Fast-Forward = 10 s, OK = jump there, Back = close the box.
+  var jumpMode = false;
+
+  // Move the pending seek position (step is a fraction of the whole movie, e.g. 0.02 = 2%)
+  // and show the player's own preview plus our OSD with the target time.
+  function adjustScrub(el, step) {
     var v = findVideo();
     if (!v || !isFinite(v.duration) || v.duration <= 0) { notify('Video not ready yet'); return; }
-    if (!scrubState || scrubState.el !== el) {
+    if (el && (!scrubState || scrubState.el !== el)) scrubState = null;
+    if (!scrubState) {
       var start = Math.max(0, Math.min(1, (v.currentTime || 0) / v.duration));
-      scrubState = { el: el, ratio: start, base: start };
+      scrubState = { el: el || null, ratio: start, base: start };
     }
-    if (dir) scrubState.ratio = Math.max(0, Math.min(1, scrubState.ratio + dir * 0.02));
-    var pt = scrubPoint(el, scrubState.ratio);
-    pointerLike(el, 'pointermove', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
+    jumpMode = true;
+    if (step) scrubState.ratio = Math.max(0, Math.min(1, scrubState.ratio + step));
+    var track = el || scrubState.el;
+    if (track && track.isConnected) {
+      var pt = scrubPoint(track, scrubState.ratio);
+      pointerLike(track, 'pointermove', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
+    }
     sendOsd({
-      title: 'Jump to', ratio: scrubState.ratio, base: scrubState.base,
+      title: 'JUMP TO', ratio: scrubState.ratio, base: scrubState.base,
       time: scrubState.ratio * v.duration, duration: v.duration,
-      hint: 'Left/Right: move 2%   OK: jump   Back: cancel'
+      hint: 'Left/Right: 2%    Rewind/Fast-Forward: 10 s    OK: jump    Back: close'
     });
   }
 
   function cancelScrub() {
-    if (!scrubState) return;
+    jumpMode = false;
+    if (!scrubState) { sendOsd(null); return; }
     scrubState = null;
     sendOsd(null);
     wake();
@@ -450,26 +461,49 @@
   function commitScrub(el) {
     var v = findVideo();
     if (!v || !isFinite(v.duration) || v.duration <= 0) { notify('Video not ready yet'); return; }
-    if (!scrubState || scrubState.el !== el) { notify('Press Left/Right to pick a point, then OK to jump'); return; }
+    if (!scrubState) { notify('Press Left/Right to pick a point, then OK to jump'); return; }
     var ratio = scrubState.ratio;
     var target = ratio * v.duration;
-    var pt = scrubPoint(el, ratio);
-    var savedCapture = el.setPointerCapture;
-    try { el.setPointerCapture = function () {}; } catch (e) {}
-    pointerLike(el, 'pointermove', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
-    pointerLike(el, 'pointerdown', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 });
-    pointerLike(el, 'pointerup', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
-    try {
-      if (savedCapture) el.setPointerCapture = savedCapture; else delete el.setPointerCapture;
-    } catch (e) {}
-    // The player's own handlers normally seek on pointerup; set the time as well in case they don't.
+    var track = el || scrubState.el;
+    if (track && track.isConnected) {
+      var pt = scrubPoint(track, ratio);
+      var savedCapture = track.setPointerCapture;
+      try { track.setPointerCapture = function () {}; } catch (e) {}
+      pointerLike(track, 'pointermove', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      pointerLike(track, 'pointerdown', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 1 });
+      pointerLike(track, 'pointerup', pt.x, pt.y, { pointerId: 1, pointerType: 'mouse', isPrimary: true });
+      try {
+        if (savedCapture) track.setPointerCapture = savedCapture; else delete track.setPointerCapture;
+      } catch (e) {}
+    }
+    // The player's own handlers normally seek on pointerup; set the time directly as well.
     try { v.currentTime = target; } catch (e) {}
     scrubState = null;
+    jumpMode = false;
     sendOsd({
-      title: 'Jumped to', ratio: ratio, base: ratio, time: target, duration: v.duration,
-      hint: 'Left/Right: pick another point', transient: 1500
+      title: 'JUMPED TO', ratio: ratio, base: ratio, time: target, duration: v.duration,
+      hint: 'Green button: jump again    Down: player buttons', transient: 1800
     });
     wake();
+  }
+
+  // Open the jump box at the current playback position (press OK on the player area, or Green).
+  function openJumpMode(quiet) {
+    var v = findVideo();
+    if (!v || !isFinite(v.duration) || v.duration <= 0) {
+      if (!quiet) notify('Video not ready yet - press OK on the player area again in a second');
+      return false;
+    }
+    if (!jumpMode || !scrubState) {
+      var track = findScrubTrack(true);
+      var start = Math.max(0, Math.min(1, (v.currentTime || 0) / v.duration));
+      scrubState = { el: track || null, ratio: start, base: start };
+      jumpMode = true;
+      adjustScrub(scrubState.el, 0);
+    }
+    var vis = findScrubTrack(false);
+    if (vis) focusEl(vis);
+    return true;
   }
 
   // Left/Right while the highlight is on a slider or timeline: aim along it instead of moving away.
@@ -480,7 +514,7 @@
     else if (virtualEl && isScrubTrack(virtualEl) && virtualEl.isConnected) track = virtualEl;
     if (track) {
       wake();
-      adjustScrub(track, sign);
+      adjustScrub(track, sign * 0.02);
       return true;
     }
     var cur = currentElement();
@@ -720,7 +754,7 @@
     } catch (e) {}
     if (TOP && !frameHintShown && ui.toast) {
       frameHintShown = true;
-      toast('Player: Left/Right jumps along the timeline, Down picks the buttons, Back returns to the page');
+      toast('Jump box: Left/Right aims, OK jumps. Down = player buttons, Back closes the box');
     }
   }
 
@@ -976,12 +1010,73 @@
       if (TOP) toggleMode(); else try { window.top.postMessage({ sevenCmd: 'mode' }, '*'); } catch (err) {}
       return;
     }
+    // Green button: open the jump box on the player (works from the page or inside the player).
+    if (k === KEY.GREEN) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (TOP) {
+        var jf = virtualEl && isFrame(virtualEl) ? virtualEl : null;
+        if (!jf) {
+          var allFrames = document.querySelectorAll('iframe, frame');
+          for (var gi = 0; gi < allFrames.length; gi++) {
+            if (allFrames[gi].__sevenOk === true) { jf = allFrames[gi]; break; }
+          }
+          if (!jf && allFrames.length === 1) jf = allFrames[0];
+        }
+        if (jf) { if (virtualEl !== jf) focusEl(jf); doEnterFrame(jf); }
+        else if (ui.toast) toast('Open a video first, then press Green to jump to a time');
+      } else {
+        wake();
+        openJumpMode();
+      }
+      return;
+    }
     // Remote's Rewind / Fast-Forward buttons: jump 10 seconds, from any page or frame.
+    // While the jump box is open they fine-tune the target by 10 seconds instead.
     if (k === KEY.REW || k === KEY.FF) {
       e.preventDefault(); e.stopImmediatePropagation();
+      if (jumpMode) {
+        var jv = findVideo();
+        if (jv && isFinite(jv.duration) && jv.duration > 0) {
+          adjustScrub(scrubState ? scrubState.el : null, (k === KEY.FF ? 10 : -10) / jv.duration);
+        }
+        return;
+      }
       if (!TOP) wake();
       seekAnywhere(k === KEY.FF ? 10 : -10);
       return;
+    }
+
+    // Jump box is open: Left/Right aim, OK jumps, Up/Down closes it and picks the player
+    // buttons, Back closes it. This works even if the player's own controls are hidden.
+    if (jumpMode) {
+      var jt = scrubState ? scrubState.el : null;
+      if (k === KEY.LEFT || k === KEY.RIGHT) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        wake();
+        adjustScrub(jt, k === KEY.RIGHT ? 0.02 : -0.02);
+        return;
+      }
+      if (k === KEY.OK) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        wake();
+        commitScrub(jt);
+        return;
+      }
+      if (k === KEY.BACK || k === KEY.BACK_ALT || k === KEY.ESC) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        cancelScrub();
+        return;
+      }
+      if (k === KEY.UP || k === KEY.DOWN) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        var jdir = k === KEY.UP ? 'up' : 'down';
+        jumpMode = false;
+        scrubState = null;
+        sendOsd(null);
+        wake();
+        setTimeout(function () { moveFocus(jdir); }, 260);
+        return;
+      }
     }
 
     // Typing in a text field: arrows left/right move the caret, up/down leaves the field.
@@ -1152,19 +1247,31 @@
         seekInFrame(d.sevenSeek);
         return;
       }
-      if (d.sevenEnter) {
+      if (d.sevenOpenJump) {
         lastActivity = Date.now();
         wake();
-        setTimeout(wake, 150);
-        // Land the highlight on the timeline so Left/Right can jump to any point
-        // straight away; Up then moves the highlight onto the control buttons.
+        openJumpMode();
+        return;
+      }
+      if (d.sevenEnter) {
+        lastActivity = Date.now();
+        // Forget any highlight left over from a previous visit so the jump box opens fresh.
+        if (virtualEl && !isScrubTrack(virtualEl)) {
+          try { virtualEl.classList.remove('sevenmovies-hot'); } catch (e) {}
+          virtualEl = null;
+        }
+        wake();
+        setTimeout(wake, 120);
+        // Open our own big Jump box straight away so Left/Right can aim at any point.
+        // The player may still be loading, so retry briefly; if the user has already
+        // moved the highlight to a button, leave them to the normal button navigation.
         var tries = 0;
-        (function landOnTimeline() {
+        (function tryOpenJump() {
           tries++;
-          if (tries > 1 && (virtualEl || (document.activeElement && document.activeElement !== document.body))) return;
-          var track = findScrubTrack(false);
-          if (track) { focusEl(track); return; }
-          if (tries < 8) setTimeout(landOnTimeline, 160);
+          if (jumpMode) return;
+          if (tries > 1 && virtualEl && !isScrubTrack(virtualEl)) return;
+          if (openJumpMode(true)) return;
+          if (tries < 20) setTimeout(tryOpenJump, 300);
         })();
       }
     });
