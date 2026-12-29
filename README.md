@@ -1,6 +1,6 @@
 # 7Movies TV (TizenBrew module)
 
-A small TizenBrew module that opens **https://7movies.mn/** full-screen on a Samsung TV, with a remote-controlled pointer, an on-screen address bar and an ad/pop-up blocker.
+A small TizenBrew module that opens **https://7movies.mn/** full-screen on a Samsung TV, with a TV-style arrow-key selection, an on-screen address bar and an ad/pop-up blocker.
 
 ## Install
 
@@ -17,14 +17,26 @@ A small TizenBrew module that opens **https://7movies.mn/** full-screen on a Sam
 
 ## Remote controls
 
+**Selection mode (default)** — like a normal TV app, no cursor:
+
 | Button | Action |
 |---|---|
-| Arrow keys | Move the on-screen pointer (it never disappears; hold near the top/bottom edge to scroll) |
-| OK | Click where the pointer is |
-| Back | Go back (or close the address bar / on-screen keyboard) |
-| CH ▲ / Red | Open the address bar (type any website address or search text) |
+| Arrow keys | Move the red highlight from one link / button / poster to the next |
+| OK | Open the highlighted item (or type in a text box) |
+| Back | Previous page |
+| Up/Down while typing | Leave the text box and go back to the highlight |
+| CH ▲ | Open the address bar (type any website or search text) |
 | CH ▼ | Go to 7movies.mn home |
-| Play / Pause | Play or pause the video that is on screen |
+| Play / Pause | Play or pause the video on screen (while a video is highlighted, ◄ / ► seek ±10 s) |
+| Red | Switch to Pointer mode / back to Selection mode |
+
+**Pointer mode** — a free on-screen cursor for hard-to-reach spots:
+
+| Button | Action |
+|---|---|
+| Arrow keys | Move the white/red cursor (hold near the top/bottom edge to scroll) |
+| OK | Click where the cursor is |
+| Red | Switch back to Selection mode |
 
 ## Notes
 

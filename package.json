@@ -1,7 +1,7 @@
 {
   "name": "7movies-tv",
   "appName": "7Movies TV",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Opens 7movies.mn inside TizenBrew with a remote-controlled pointer, an address bar and an ad blocker.",
   "packageType": "mods",
   "websiteURL": "https://7movies.mn/",

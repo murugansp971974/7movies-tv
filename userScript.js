@@ -1,7 +1,10 @@
-/* 7Movies TV — a TizenBrew module that opens 7movies.mn inside TizenBrew with a remote-controlled
-   pointer, an address bar and an ad blocker.
-   Injected into every page and frame. ES5 only (works on older Tizen Chromium too).
-   Pointer / blocker approach adapted from FZ-Labz/tv-browser (MIT licence). */
+/* 7Movies TV — a TizenBrew module that opens 7movies.mn inside TizenBrew.
+   Two ways to control the page with the TV remote:
+     - Selection mode (default): arrow keys move a highlight from one link/button to the next,
+       OK opens it — like a normal TV app (Netflix/YouTube). No cursor needed.
+     - Pointer mode: arrow keys move an on-screen cursor (press Red to toggle).
+   Plus an on-screen address bar (CH up), home (CH down) and an ad/pop-up blocker.
+   ES5 only (works on older Tizen Chromium too). Ad-block approach adapted from FZ-Labz/tv-browser (MIT). */
 (function () {
   'use strict';
   if (window.__sevenMoviesTv) return;
@@ -53,8 +56,11 @@
   function noteBlocked(what, url) {
     blocked++;
     try { console.info('[7movies-tv] blocked ' + what + ': ' + url); } catch (e) {}
-    if (TOP && ui.count) ui.count.textContent = blocked;
-    else if (!TOP) try { window.top.postMessage({ sevenMoviesBlocked: 1 }, '*'); } catch (e) {}
+    if (TOP) {
+      if (ui.count) ui.count.textContent = blocked;
+    } else {
+      try { window.top.postMessage({ sevenMoviesBlocked: 1 }, '*'); } catch (e) {}
+    }
   }
 
   // Scripts and frames from ad hosts never load.
@@ -220,6 +226,16 @@
   if (document.documentElement) injectHideStyle();
   else document.addEventListener('DOMContentLoaded', injectHideStyle);
 
+  // Highlight ring for the item currently selected with the arrow keys.
+  function injectFocusStyle() {
+    var style = document.createElement('style');
+    style.textContent = 'a:focus, button:focus, input:focus, select:focus, textarea:focus, [tabindex]:focus, [role="button"]:focus, [role="link"]:focus, [role="tab"]:focus, [role="menuitem"]:focus, video:focus {' +
+      ' outline: 4px solid #e50914 !important; outline-offset: 3px !important; box-shadow: 0 0 0 6px rgba(229,9,20,.35) !important; border-radius: 6px; }';
+    (document.head || document.documentElement).appendChild(style);
+  }
+  if (document.documentElement) injectFocusStyle();
+  else document.addEventListener('DOMContentLoaded', injectFocusStyle);
+
   // Links that would open a new tab open here instead; links to ad hosts go nowhere.
   document.addEventListener('click', function (e) {
     var a = e.target && e.target.closest ? e.target.closest('a[href]') : null;
@@ -228,17 +244,206 @@
     if (a.target && a.target !== '_self' && /^https?:/.test(a.href)) { e.preventDefault(); location.href = a.href; }
   }, true);
 
-  if (!TOP) return;
+  /* ---------- Remote keys ---------- */
 
-  /* ---------- Remote control UI (top window only) ---------- */
+  var KEY = {
+    LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, OK: 13, BACK: 10009, BACK_ALT: 8, ESC: 27,
+    CH_UP: 427, CH_DOWN: 428, PLAY_PAUSE: 10252, PLAY: 415, PAUSE: 19, RED: 403
+  };
 
-  // The pointer never auto-hides: on a TV remote, a vanishing cursor makes the app feel broken.
+  function editing() {
+    var a = document.activeElement;
+    if (!a) return false;
+    var tag = a.tagName;
+    return tag === 'TEXTAREA' || a.isContentEditable || (tag === 'INPUT' && !/^(button|submit|checkbox|radio|range|color|file|image|reset)$/i.test(a.type));
+  }
+
+  function togglePlayback() {
+    var videos = document.querySelectorAll('video');
+    for (var i = 0; i < videos.length; i++) {
+      var v = videos[i];
+      try {
+        if (v.readyState > 0 || v.currentSrc) {
+          if (v.paused) v.play(); else v.pause();
+          return true;
+        }
+      } catch (e) {}
+    }
+    return false;
+  }
+
+  /* ---------- Selection mode (arrow-key highlight navigation) ---------- */
+
+  var SELECTOR = 'a[href], button, input:not([type="hidden"]), select, textarea, [tabindex], [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], summary, [onclick], video[controls], audio[controls]';
+  var lastFocus = null;
+  var lastHovered = null;
+
+  function isVisible(el) {
+    if (!el || el.nodeType !== 1 || !el.isConnected) return false;
+    if (el.disabled) return false;
+    if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.checkVisibility) {
+      try {
+        if (!el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
+      } catch (e) {}
+    }
+    var r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) return false;
+    // Drop off-canvas elements (menus parked far outside the page) but keep items
+    // sitting off-screen inside horizontal carousels, so they can be scrolled into view.
+    if (r.right < -400 || r.bottom < -400 || r.left > window.innerWidth + 4000 || r.top > window.innerHeight + 4000) return false;
+    if (!el.checkVisibility) {
+      var cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || parseFloat(cs.opacity) === 0) return false;
+    }
+    return true;
+  }
+
+  function collect() {
+    var nodes = document.querySelectorAll(SELECTOR);
+    var out = [];
+    for (var i = 0; i < nodes.length && out.length < 700; i++) {
+      var el = nodes[i];
+      if (ui.root && ui.root.contains(el)) continue;
+      if (el.getAttribute('tabindex') === '-1' && !(el.matches && el.matches('[role="button"], [role="link"], [onclick]'))) continue;
+      if (!isVisible(el)) continue;
+      out.push({ el: el, r: el.getBoundingClientRect() });
+    }
+    return out;
+  }
+
+  // The element the highlight is currently on (activeElement, or the last one we focused
+  // if focus has since dropped to <body> after a re-render).
+  function currentElement() {
+    var a = document.activeElement;
+    if (a && a !== document.body && a !== document.documentElement && a.matches && a.matches(SELECTOR) && isVisible(a)) {
+      return { el: a, r: a.getBoundingClientRect() };
+    }
+    if (lastFocus && lastFocus.isConnected && isVisible(lastFocus)) {
+      return { el: lastFocus, r: lastFocus.getBoundingClientRect() };
+    }
+    return null;
+  }
+
+  function hover(el) {
+    if (lastHovered === el) return;
+    try {
+      if (lastHovered) {
+        lastHovered.dispatchEvent(new MouseEvent('mouseout', { bubbles: true }));
+        lastHovered.dispatchEvent(new MouseEvent('mouseleave', { bubbles: false }));
+      }
+    } catch (e) {}
+    lastHovered = el;
+    if (!el) return;
+    try {
+      var r = el.getBoundingClientRect();
+      var x = r.left + r.width / 2, y = r.top + r.height / 2;
+      var init = { bubbles: true, cancelable: true, view: window, clientX: x, clientY: y };
+      el.dispatchEvent(new MouseEvent('mouseover', init));
+      el.dispatchEvent(new MouseEvent('mouseenter', { bubbles: false, cancelable: true, view: window, clientX: x, clientY: y }));
+      el.dispatchEvent(new MouseEvent('mousemove', init));
+    } catch (e) {}
+  }
+
+  function focusEl(el) {
+    lastFocus = el;
+    try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) { return; } }
+    var r = el.getBoundingClientRect();
+    var vw = window.innerWidth, vh = window.innerHeight;
+    if (r.top < 0 || r.bottom > vh || r.left < 0 || r.right > vw) {
+      try { el.scrollIntoView({ block: 'nearest', inline: 'center' }); } catch (e) { try { el.scrollIntoView(false); } catch (e2) {} }
+    }
+    hover(el);
+  }
+
+  function axisOffset(a1, a2, b1, b2, deltaCenter) {
+    var overlap = Math.min(a2, b2) - Math.max(a1, b1);
+    if (overlap > 0) return 0;
+    return Math.abs(deltaCenter);
+  }
+
+  function moveFocus(dir) {
+    var cur = currentElement();
+    var items = collect();
+    if (!items.length) return false;
+
+    if (!cur) {
+      // Nothing selected yet: start with the topmost (then leftmost) item on screen.
+      var first = null, firstScore = Infinity;
+      for (var i = 0; i < items.length; i++) {
+        var r0 = items[i].r;
+        if (r0.bottom < 0 || r0.top > window.innerHeight || r0.right < 0 || r0.left > window.innerWidth) continue;
+        var s0 = r0.top + r0.left * 0.25;
+        if (s0 < firstScore) { firstScore = s0; first = items[i]; }
+      }
+      if (!first) first = items[0];
+      focusEl(first.el);
+      return true;
+    }
+
+    var cr = cur.r;
+    var ccx = cr.left + cr.width / 2, ccy = cr.top + cr.height / 2;
+    var best = null, bestScore = Infinity;
+
+    for (var j = 0; j < items.length; j++) {
+      var it = items[j], el = it.el;
+      if (el === cur.el) continue;
+      // Do not move into a child of the current item, or out to a wrapper that contains it.
+      if (cur.el.contains && cur.el.contains(el)) continue;
+      if (el.contains && el.contains(cur.el)) continue;
+      var r2 = it.r;
+      var cx = r2.left + r2.width / 2, cy = r2.top + r2.height / 2;
+      var dx = cx - ccx, dy = cy - ccy;
+      var gap, offAxis, score;
+      if (dir === 'right') {
+        if (r2.right <= cr.left + 4 || dx <= 4) continue;
+        gap = Math.max(0, r2.left - cr.right);
+        offAxis = axisOffset(cr.top, cr.bottom, r2.top, r2.bottom, dy);
+        score = gap + offAxis * 2.5 + Math.abs(dy) * 0.01;
+      } else if (dir === 'left') {
+        if (r2.left >= cr.right - 4 || dx >= -4) continue;
+        gap = Math.max(0, cr.left - r2.right);
+        offAxis = axisOffset(cr.top, cr.bottom, r2.top, r2.bottom, dy);
+        score = gap + offAxis * 2.5 + Math.abs(dy) * 0.01;
+      } else if (dir === 'down') {
+        if (r2.bottom <= cr.top + 4 || dy <= 4) continue;
+        gap = Math.max(0, r2.top - cr.bottom);
+        offAxis = axisOffset(cr.left, cr.right, r2.left, r2.right, dx);
+        score = gap + offAxis * 2.5 + Math.abs(dx) * 0.01;
+      } else {
+        if (r2.top >= cr.bottom - 4 || dy >= -4) continue;
+        gap = Math.max(0, cr.top - r2.bottom);
+        offAxis = axisOffset(cr.left, cr.right, r2.left, r2.right, dx);
+        score = gap + offAxis * 2.5 + Math.abs(dx) * 0.01;
+      }
+      if (score < bestScore) { bestScore = score; best = it; }
+    }
+
+    if (!best) return false;
+    focusEl(best.el);
+    return true;
+  }
+
+  function activate() {
+    var el = currentElement() ? (document.activeElement && document.activeElement !== document.body ? document.activeElement : currentElement().el) : null;
+    if (!el) { moveFocus('down'); return; }
+    try { el.click(); } catch (e) {
+      try { el.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window })); } catch (e2) {}
+    }
+  }
+
+  /* ---------- Top window chrome: pointer mode, address bar, toasts ---------- */
+
+  var MODE_KEY = 'sevenmovies-mode';
+  function loadMode() {
+    try { return localStorage.getItem(MODE_KEY) === 'pointer' ? 'pointer' : 'select'; } catch (e) { return 'select'; }
+  }
+  function saveMode(m) {
+    try { localStorage.setItem(MODE_KEY, m); } catch (e) {}
+  }
+  var mode = TOP ? loadMode() : 'select';
+  // Pointer never auto-hides: on a TV remote, a vanishing cursor makes the app feel broken.
   var pointer = { x: 0, y: 0, visible: true, held: 0, lastKey: 0 };
-  var KEY = { LEFT: 37, UP: 38, RIGHT: 39, DOWN: 40, OK: 13, BACK: 10009, BACK_ALT: 8, ESC: 27, CH_UP: 427, CH_DOWN: 428, PLAY_PAUSE: 10252, PLAY: 415, PAUSE: 19, RED: 403 };
-
-  window.addEventListener('message', function (e) {
-    if (e.data && e.data.sevenMoviesBlocked) { blocked++; if (ui.count) ui.count.textContent = blocked; }
-  });
 
   function el(tag, css, parent) {
     var node = document.createElement(tag);
@@ -248,10 +453,10 @@
   }
 
   function buildUI() {
-    if (ui.root || !document.body) return;
+    if (!TOP || ui.root || !document.body) return;
     var root = ui.root = el('div', 'all:initial;position:fixed;top:0;left:0;right:0;bottom:0;pointer-events:none;z-index:2147483647;font:500 22px/1.3 system-ui,sans-serif;');
     root.id = 'sevenmovies-tv-ui';
-    ui.pointer = el('div', 'position:absolute;left:0;top:0;width:30px;height:30px;margin:-15px 0 0 -15px;border-radius:50%;background:rgba(255,255,255,.92);border:3px solid #e50914;box-shadow:0 2px 12px rgba(0,0,0,.6);will-change:transform;', root);
+    ui.pointer = el('div', 'position:absolute;left:0;top:0;width:30px;height:30px;margin:-15px 0 0 -15px;border-radius:50%;background:rgba(255,255,255,.92);border:3px solid #e50914;box-shadow:0 2px 12px rgba(0,0,0,.6);will-change:transform;display:none;', root);
     var bar = ui.bar = el('div', 'position:absolute;left:40px;right:40px;top:24px;display:none;align-items:center;padding:14px 18px;border-radius:18px;background:rgba(20,20,24,.94);color:#fff;box-shadow:0 10px 40px rgba(0,0,0,.6);pointer-events:auto;', root);
     ui.input = el('input', 'flex:1;min-width:0;font:500 26px/1.2 system-ui,sans-serif;padding:12px 16px;border-radius:12px;border:2px solid #e50914;background:#fff;color:#111;outline:none;', bar);
     ui.input.type = 'url';
@@ -263,12 +468,14 @@
     ui.count.textContent = blocked;
     var help = el('span', 'white-space:nowrap;color:#bbb;font-size:18px;margin-left:16px;', bar);
     help.textContent = 'OK go | Back close | CH down = 7movies home';
-    ui.toast = el('div', 'position:absolute;left:50%;bottom:48px;transform:translateX(-50%);padding:12px 22px;border-radius:999px;background:rgba(20,20,24,.9);color:#fff;font-size:20px;opacity:0;transition:opacity .3s;', root);
+    ui.toast = el('div', 'position:absolute;left:50%;bottom:48px;transform:translateX(-50%);padding:12px 22px;border-radius:999px;background:rgba(20,20,24,.9);color:#fff;font-size:20px;opacity:0;transition:opacity .3s;white-space:nowrap;', root);
     document.body.appendChild(root);
     ui.input.addEventListener('keydown', function (e) {
       if (e.keyCode === KEY.OK) { e.preventDefault(); go(ui.input.value); }
     });
     pointer.x = innerWidth / 2; pointer.y = innerHeight / 2;
+    pointer.visible = mode === 'pointer';
+    ui.pointer.style.display = mode === 'pointer' ? 'block' : 'none';
     drawPointer();
   }
 
@@ -277,7 +484,7 @@
     ui.toast.textContent = text;
     ui.toast.style.opacity = 1;
     clearTimeout(ui.toastTimer);
-    ui.toastTimer = setTimeout(function () { ui.toast.style.opacity = 0; }, 1800);
+    ui.toastTimer = setTimeout(function () { ui.toast.style.opacity = 0; }, 2600);
   }
 
   function normalise(text) {
@@ -297,6 +504,7 @@
 
   function openBar() {
     buildUI();
+    if (!ui.bar) return;
     ui.bar.style.display = 'flex';
     ui.input.value = location.href;
     ui.input.focus();
@@ -335,7 +543,7 @@
     else window.scrollBy(0, dy);
   }
 
-  function move(dx, dy) {
+  function movePointer(dx, dy) {
     var now = Date.now();
     pointer.held = now - pointer.lastKey < 150 ? Math.min(pointer.held + 1, 30) : 0;
     pointer.lastKey = now;
@@ -359,6 +567,7 @@
   }
 
   function clickAt(x, y) {
+    if (!ui.root) return;
     ui.root.style.display = 'none';
     var target = document.elementFromPoint(x, y);
     ui.root.style.display = '';
@@ -382,52 +591,144 @@
     if (typeof target.click === 'function') target.click(); else fire(target, 'click', x, y);
   }
 
-  function editing() {
-    var a = document.activeElement;
-    if (!a) return false;
-    var tag = a.tagName;
-    return tag === 'TEXTAREA' || a.isContentEditable || (tag === 'INPUT' && !/^(button|submit|checkbox|radio|range|color|file|image|reset)$/i.test(a.type));
-  }
-
-  function togglePlayback() {
-    var videos = document.querySelectorAll('video');
-    for (var i = 0; i < videos.length; i++) {
-      var v = videos[i];
-      if (v.readyState > 0) { if (v.paused) v.play(); else v.pause(); return true; }
+  function toggleMode() {
+    if (!TOP) return;
+    mode = mode === 'select' ? 'pointer' : 'select';
+    saveMode(mode);
+    if (ui.pointer) {
+      pointer.visible = mode === 'pointer';
+      ui.pointer.style.display = mode === 'pointer' ? 'block' : 'none';
+      drawPointer();
     }
-    return false;
+    if (mode === 'pointer') hover(null);
+    toast(mode === 'pointer' ? 'Pointer mode: arrows move the cursor. Press Red for Selection mode.' : 'Selection mode: arrows highlight, OK opens. Press Red for Pointer mode.');
   }
 
-  window.addEventListener('keydown', function (e) {
+  /* ---------- Key handling (runs in top window and inside player frames) ---------- */
+
+  function handleKey(e) {
     var k = e.keyCode;
     buildUI();
-    if (k === KEY.CH_UP || k === KEY.RED) { e.preventDefault(); e.stopImmediatePropagation(); openBar(); return; }
-    if (k === KEY.CH_DOWN) { e.preventDefault(); e.stopImmediatePropagation(); location.href = HOME; return; }
-    if (k === KEY.PLAY_PAUSE || k === KEY.PLAY || k === KEY.PAUSE) { if (togglePlayback()) { e.preventDefault(); e.stopImmediatePropagation(); } return; }
-    if (k === KEY.BACK || k === KEY.BACK_ALT || k === KEY.ESC) {
-      if (barOpen()) { e.preventDefault(); e.stopImmediatePropagation(); closeBar(); return; }
-      if (editing()) { if (k === KEY.BACK_ALT) return; e.preventDefault(); e.stopImmediatePropagation(); document.activeElement.blur(); return; }
-      e.preventDefault(); e.stopImmediatePropagation();
-      if (history.length > 1) history.back(); else location.href = HOME;
+
+    // Address bar open: the input owns the keyboard.
+    if (TOP && barOpen()) {
+      if (k === KEY.BACK || k === KEY.BACK_ALT || k === KEY.ESC || k === KEY.UP || k === KEY.DOWN) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        closeBar();
+      }
       return;
     }
-    if (barOpen() || editing()) {
-      // Up/down leave a text box; left/right stay with the caret.
-      if (k === KEY.UP || k === KEY.DOWN) { if (barOpen()) return; document.activeElement.blur(); }
-      else return;
-    }
-    var dx = 0, dy = 0;
-    if (k === KEY.LEFT) dx = -1; else if (k === KEY.RIGHT) dx = 1; else if (k === KEY.UP) dy = -1; else if (k === KEY.DOWN) dy = 1;
-    if (dx || dy) { e.preventDefault(); e.stopImmediatePropagation(); move(dx, dy); return; }
-    if (k === KEY.OK) {
-      if (!pointer.visible) { pointer.visible = true; drawPointer(); e.preventDefault(); return; }
+
+    // Global keys work from any frame (forwarded to the top window when inside an iframe).
+    if (k === KEY.CH_UP) {
       e.preventDefault(); e.stopImmediatePropagation();
-      clickAt(pointer.x, pointer.y);
+      if (TOP) openBar(); else try { window.top.postMessage({ sevenCmd: 'bar' }, '*'); } catch (err) {}
+      return;
     }
-  }, true);
+    if (k === KEY.CH_DOWN) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (TOP) location.href = HOME; else try { window.top.postMessage({ sevenCmd: 'home' }, '*'); } catch (err) {}
+      return;
+    }
+    if (k === KEY.RED) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (TOP) toggleMode(); else try { window.top.postMessage({ sevenCmd: 'mode' }, '*'); } catch (err) {}
+      return;
+    }
+
+    // Typing in a text field: arrows left/right move the caret, up/down leaves the field.
+    if (editing()) {
+      var a = document.activeElement;
+      if (k === KEY.UP || k === KEY.DOWN) {
+        if (a && a.tagName === 'INPUT') {
+          e.preventDefault(); e.stopImmediatePropagation();
+          lastFocus = a;
+          try { a.blur(); } catch (err) {}
+          moveFocus(k === KEY.UP ? 'up' : 'down');
+        }
+        return;
+      }
+      if (k === KEY.BACK || k === KEY.ESC) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        try { a.blur(); } catch (err) {}
+      }
+      return;
+    }
+
+    // Video focused: left/right seek instead of moving the highlight.
+    var ae = document.activeElement;
+    if (ae && ae.tagName === 'VIDEO' && (k === KEY.LEFT || k === KEY.RIGHT)) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      try { ae.currentTime = Math.max(0, ae.currentTime + (k === KEY.RIGHT ? 10 : -10)); } catch (err) {}
+      return;
+    }
+
+    // Pointer mode (top window only; frames always use selection navigation).
+    if (TOP && mode === 'pointer') {
+      var pdx = 0, pdy = 0;
+      if (k === KEY.LEFT) pdx = -1; else if (k === KEY.RIGHT) pdx = 1; else if (k === KEY.UP) pdy = -1; else if (k === KEY.DOWN) pdy = 1;
+      if (pdx || pdy) { e.preventDefault(); e.stopImmediatePropagation(); pointer.visible = true; movePointer(pdx, pdy); return; }
+      if (k === KEY.OK) {
+        e.preventDefault(); e.stopImmediatePropagation();
+        clickAt(pointer.x, pointer.y);
+        return;
+      }
+    }
+
+    // Selection mode: arrow keys move the highlight.
+    var dir = null;
+    if (k === KEY.LEFT) dir = 'left';
+    else if (k === KEY.RIGHT) dir = 'right';
+    else if (k === KEY.UP) dir = 'up';
+    else if (k === KEY.DOWN) dir = 'down';
+    if (dir) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      moveFocus(dir);
+      return;
+    }
+
+    if (k === KEY.OK) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      activate();
+      return;
+    }
+
+    if (k === KEY.PLAY_PAUSE || k === KEY.PLAY || k === KEY.PAUSE) {
+      if (togglePlayback()) { e.preventDefault(); e.stopImmediatePropagation(); }
+      return;
+    }
+
+    if (k === KEY.BACK || k === KEY.BACK_ALT || k === KEY.ESC) {
+      e.preventDefault(); e.stopImmediatePropagation();
+      if (history.length > 1) history.back();
+      else if (TOP) location.href = HOME;
+      else { try { window.top.postMessage({ sevenCmd: 'back' }, '*'); } catch (err) {} }
+    }
+  }
+
+  window.addEventListener('keydown', handleKey, true);
+
+  if (TOP) {
+    window.addEventListener('message', function (e) {
+      var d = e.data;
+      if (!d || typeof d !== 'object') return;
+      if (d.sevenMoviesBlocked) {
+        blocked++;
+        if (ui.count) ui.count.textContent = blocked;
+        return;
+      }
+      if (d.sevenCmd === 'bar') openBar();
+      else if (d.sevenCmd === 'home') location.href = HOME;
+      else if (d.sevenCmd === 'mode') toggleMode();
+      else if (d.sevenCmd === 'back') { if (history.length > 1) history.back(); else location.href = HOME; }
+    });
+  }
 
   if (document.body) buildUI();
   else document.addEventListener('DOMContentLoaded', buildUI);
 
-  window.sevenMoviesTv = { open: openBar, go: go, isAdUrl: isAdUrl, blocked: function () { return blocked; } };
+  window.sevenMoviesTv = {
+    open: openBar, go: go, isAdUrl: isAdUrl, blocked: function () { return blocked; },
+    mode: function () { return mode; }, setMode: function (m) { if (TOP && m !== mode) toggleMode(); }
+  };
 })();
